@@ -1,223 +1,214 @@
-// Step-catcher: a long-only trend bot for four tokenized US stocks/ETFs
-// (NVDAX, QQQX, SPYX, TSLAX) on 1-minute on-chain bars.
+// Step-catcher: a long-only trend bot for the four tokenized stocks.
 //
-// Idea: these pools mostly chop sideways and then step to a new level in a
-// few minutes (a burst of real flow after a quiet stretch) and hold that
-// level for hours. The bot waits for a genuine step, buys it once, and then
-// sits on the new level until the slower trend dies or a wide trailing stop
-// is hit. It never chases: entries need a fast 10-minute jump (or a strong
-// 30-minute rise) confirmed by a positive 30-minute return, and it refuses
-// entries into an already-extended 2-hour move. It scales into a winner
-// only on small pullbacks toward its own entry price, never at new highs,
-// and it exits in tranches only through the exit rules below.
+// Idea in one line: catch the start of a sharp upward step, confirm the
+// slower trend is still with us, add only when price comes back to us,
+// and get out the moment the slow trend dies or the move gives back 2%.
 //
-// Costs: a full round trip pays ~42 bps (10 bps fee + 5 bps slippage +
-// price impact), so every trade must earn its keep. Entries are split into
-// four equal orders and exits likewise, so one round trip is eight filled
-// orders; splitting is cost-neutral (fees are proportional and the fills of
-// one reply share one pool move) and keeps the trade count honest.
+// Entry  -- a fast 10-minute step: the close is at least STEP_BPS above
+//          the close 10 bars ago, AND the 30-minute return is still
+//          positive (30-bar momentum confirmation). The step must be
+//          fresh: it crossed the threshold on this very bar, so the bot
+//          buys the start of the move, not a move that already ran.
+// Scale-in -- ONLY on a pullback: while holding, if the close drifts back
+//          to within PULLBACK_BPS above the entry reference price and the
+//          30-minute trend is still up, add a second slice. Never chase a
+//          runaway move: no add is ever sent while price is extended.
+// Exit   -- the first of: the 60-minute return turns negative (trend
+//          death), or the close falls TRAIL_BPS below the highest close
+//          seen since entry (2% trailing stop).
+// Safety -- a 25% slice per buy, at most two slices per asset (the 50%
+//          weight cap is also enforced by the harness), a short cooldown
+//          after every exit so a whipsaw cannot re-enter instantly, and
+//          an equity drawdown guard that flattens everything and pauses
+//          new entries if equity ever falls 5% below its peak.
 //
-// Risk: at most two positions, 40% of equity each; a 5% equity drawdown
-// flattens everything and pauses entries for two hours; no new entries in
-// the last hour of the window; a 2% trailing stop guards each position.
-//
-// Deterministic: no clock, no environment, no randomness — every decision
-// comes from the bars the harness sent.
+// Everything is deterministic: decisions use only the bars the harness
+// sends, in order. No clock, no environment, no randomness.
 
-import { runBars } from './vendor/makefun-bars.ts';
-import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
+import { runBars } from "./vendor/makefun-bars.ts";
+import type { BarsState, Batch, OrderInput } from "./vendor/makefun-bars.ts";
 
-// --- tunables (all in basis points unless noted) ---------------------------
-const ENTER_FAST_BPS = 50; // 10-minute log return that marks a step
-const ENTER_MID_BPS = 100; // 30-minute log return that also marks a step
-const CONFIRM_MID_BPS = 30; // 30-minute return must still be positive-ish
-const EXTENDED_120_BPS = 200; // refuse entries into a 2h move past this
-const EXIT_SLOW_BPS = -30; // 60-minute return below this: the trend is dead
-const TRAIL_BPS = 200; // trailing stop from the position's peak close
-const WEIGHT_BPS = 4000; // 40% of equity per position
-const MAX_HOLD = 2; // at most two positions at once
-const SPLIT = 4; // orders per entry / per exit
-const COOLDOWN_BARS = 240; // no re-entry into an asset this soon after exit
-const MIN_HISTORY = 120; // bars of history before the first entry
-const EXIT_BAR = 1380; // flatten everything from this scored bar on
-const ADD_NOTIONAL = 25_000_000n; // $25 scale-in on a pullback to entry
-const ADD_MAX = 3; // scale-ins per position
-const ADD_ABOVE_BPS = 30; // pullback must stay within +30 bps of entry
-const ADD_BELOW_BPS = 100; // ... and within -100 bps of entry
-const ADD_TREND_BPS = 50; // ... while the 60-minute trend is still alive
-const DD_GUARD_BPS = 500; // 5% equity drawdown flattens all + pauses
-const DD_PAUSE_BARS = 120;
-const MAX_SLIPPAGE_BPS = 200; // vs the latest close, per order
+// ---- tunables (all in basis points unless noted) -------------------------
+const STEP_BARS = 10; // fast step window
+const STEP_BPS = 25; // step must rise at least 0.25% over 10 bars
+const MOM_BARS = 30; // momentum confirmation window
+const MOM_MIN_BPS = 0; // 30-bar return must stay positive
+const EXIT_BARS = 60; // trend-death window
+const TRAIL_BPS = 200; // 2% trailing stop from the post-entry peak
+const PULLBACK_BPS = 20; // scale-in only within 0.20% above entry ref
+const SLICE_BPS = 2500; // 25% of equity per slice
+const MAX_SLICES = 2; // at most two slices per asset (<= 50% weight)
+const COOLDOWN_BARS = 10; // bars to wait after an exit before re-entry
+const DD_GUARD_BPS = 500; // 5% equity drawdown -> flatten + pause
+const DD_PAUSE_BARS = 120; // pause length after the guard fires
+const SLIPPAGE_BPS = 100; // 1% max slippage vs latest close on every order
 
-const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'];
+const SYMBOLS = ["NVDAX", "QQQX", "SPYX", "TSLAX"];
 
-// --- per-symbol memory -----------------------------------------------------
-interface AssetMemory {
-  closes: number[]; // close prices as plain numbers (ratio math only)
-  peak: number; // highest close since entry, 0 when flat
-  entry: number; // close at entry, 0 when flat
-  adds: number; // scale-ins used on this position
-  exitedSeq: number; // seq of the last exit, -1e9 when never
+interface AssetBook {
+  closes: number[]; // closes in USDC per token, oldest first
+  entryRef: number; // close at the bar the first slice was decided on
+  peak: number; // highest close seen while holding
+  slices: number; // slices currently held (0, 1 or 2)
+  lastExitSeq: number; // seq of the last exit, for the cooldown
+  pendingBuySeq: number; // seq a buy was decided on, awaiting its fill
 }
 
-const mem = new Map<string, AssetMemory>();
-for (const s of SYMBOLS) {
-  mem.set(s, { closes: [], peak: 0, entry: 0, adds: 0, exitedSeq: -1e9 });
+function freshBook(): AssetBook {
+  return {
+    closes: [],
+    entryRef: 0,
+    peak: 0,
+    slices: 0,
+    lastExitSeq: -1_000_000,
+    pendingBuySeq: -1_000_000,
+  };
 }
 
-let equityPeak = 0n; // highest equity seen, in quote units
-let coolUntilSeq = -1e9; // no entries before this seq (drawdown pause)
+const books = new Map<string, AssetBook>();
+for (const s of SYMBOLS) books.set(s, freshBook());
 
-function logReturn(closes: number[], h: number): number | null {
-  const n = closes.length;
-  if (n <= h) return null;
-  return Math.log(closes[n - 1] / closes[n - 1 - h]);
+let peakEquity = 0n;
+let pauseUntilSeq = -1;
+
+function retBps(closes: number[], barsBack: number): number | null {
+  if (closes.length <= barsBack) return null;
+  const now = closes[closes.length - 1]!;
+  const then = closes[closes.length - 1 - barsBack]!;
+  if (then <= 0) return null;
+  return ((now - then) / then) * 10_000;
 }
 
 await runBars({
-  onBatch(state: BarsState, _batch: Batch): OrderInput[] {
-    if (state.warmingUp) return [];
-    const seq = state.seq;
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
     const orders: OrderInput[] = [];
-    let committedCash = 0n; // buys already promised in this reply
+    if (state.warmingUp) return orders;
 
-    // Fold the new closes into history.
-    for (const s of SYMBOLS) {
-      const c = state.close(s);
-      if (c !== null) mem.get(s)!.closes.push(Number(c));
+    // Fold the new closes into each asset's history.
+    for (const bar of batch.bars) {
+      const book = books.get(bar.symbol);
+      if (!book) continue;
+      const scale = state.symbols.get(bar.symbol)!.price_scale;
+      book.closes.push(Number(BigInt(bar.c)) / 10 ** scale);
+      if (book.closes.length > 80) book.closes.shift();
     }
 
-    // Track the equity peak, then the drawdown guard.
-    if (state.equity > equityPeak) equityPeak = state.equity;
-    if (equityPeak > 0n && state.equity * 10000n < equityPeak * (10000n - BigInt(DD_GUARD_BPS))) {
-      if (seq > coolUntilSeq) {
-        for (const s of SYMBOLS) {
-          if ((state.positions.get(s)?.qty ?? 0n) > 0n) sellSplit(state, orders, s);
+    // Equity drawdown guard: track the peak, flatten + pause on a 5% fall.
+    const equity = state.equity;
+    if (equity > peakEquity) peakEquity = equity;
+    const guardHit =
+      peakEquity > 0n &&
+      equity < (peakEquity * BigInt(10_000 - DD_GUARD_BPS)) / 10_000n;
+    if (guardHit && state.seq > pauseUntilSeq) {
+      pauseUntilSeq = state.seq + DD_PAUSE_BARS;
+    }
+
+    let cashLeft = state.cash;
+    const paused = state.seq <= pauseUntilSeq;
+
+    for (const symbol of SYMBOLS) {
+      const book = books.get(symbol)!;
+      const close = book.closes[book.closes.length - 1];
+      if (close === undefined) continue;
+      const held = state.positions.get(symbol);
+      const holding = held !== undefined && held.qty > 0n;
+
+      // A buy decided last bar fills at this bar's open; its position is
+      // in the account by now, so clear the pending flag once seen.
+      if (holding && book.pendingBuySeq >= 0) {
+        book.pendingBuySeq = -1_000_000;
+      }
+
+      if (holding) {
+        if (close > book.peak) book.peak = close;
+        const stepDown = retBps(book.closes, EXIT_BARS);
+        const trendDead = stepDown !== null && stepDown < 0;
+        const stoppedOut = close <= book.peak * (1 - TRAIL_BPS / 10_000);
+        if (guardHit || trendDead || stoppedOut) {
+          orders.push({
+            side: "sell",
+            symbol,
+            qty: held.qty,
+            max_slippage_bps: SLIPPAGE_BPS,
+          });
+          book.slices = 0;
+          book.lastExitSeq = state.seq;
+          book.peak = 0;
+          continue;
         }
-        coolUntilSeq = seq + DD_PAUSE_BARS;
-        clearMemory();
-        return orders;
+        // Scale-in only on a pullback toward the entry reference, with
+        // the 30-minute trend still up. Never add while extended.
+        const mom = retBps(book.closes, MOM_BARS);
+        const nearEntry =
+          close <= book.entryRef * (1 + PULLBACK_BPS / 10_000) &&
+          close >= book.entryRef * (1 - PULLBACK_BPS / 10_000);
+        const awaitingFill = state.seq - book.pendingBuySeq <= 1;
+        if (
+          !paused &&
+          book.slices < MAX_SLICES &&
+          nearEntry &&
+          mom !== null &&
+          mom > MOM_MIN_BPS &&
+          !awaitingFill
+        ) {
+          const slice = (state.equity * BigInt(SLICE_BPS)) / 10_000n;
+          const room = state.weightRoom(symbol);
+          const spend = slice < room ? slice : room;
+          const affordable = spend < cashLeft ? spend : cashLeft;
+          if (affordable >= 1_000_000n) {
+            orders.push({
+              side: "buy",
+              symbol,
+              notional_quote_units: affordable,
+              max_slippage_bps: SLIPPAGE_BPS,
+            });
+            cashLeft -= affordable;
+            book.slices += 1;
+            book.pendingBuySeq = state.seq;
+          }
+        }
+        continue;
       }
-    }
 
-    const exitSeq = state.warmupBars + EXIT_BAR;
-    if (seq >= exitSeq) {
-      for (const s of SYMBOLS) {
-        if ((state.positions.get(s)?.qty ?? 0n) > 0n) sellSplit(state, orders, s);
-      }
-      return orders;
-    }
-    if (seq < coolUntilSeq) return [];
-    if (!enoughHistory()) return [];
-
-    // --- exits: wide trailing stop, or the slow trend is dead --------------
-    const selling = new Set<string>();
-    for (const s of SYMBOLS) {
-      const m = mem.get(s)!;
-      const held = state.positions.get(s)?.qty ?? 0n;
-      if (held <= 0n) continue;
-      const last = m.closes[m.closes.length - 1]!;
-      if (last > m.peak) m.peak = last;
-      const slow = logReturn(m.closes, 60);
-      const dead = slow !== null && slow * 10000 < EXIT_SLOW_BPS;
-      const trailed = last < m.peak * (1 - TRAIL_BPS / 10000);
-      if (dead || trailed) {
-        sellSplit(state, orders, s);
-        selling.add(s);
-        m.peak = 0;
-        m.entry = 0;
-        m.adds = 0;
-        m.exitedSeq = seq;
-      }
-    }
-
-    // --- scale-ins: small buys on pullbacks toward the entry price --------
-    for (const s of SYMBOLS) {
-      const m = mem.get(s)!;
-      const held = state.positions.get(s)?.qty ?? 0n;
-      if (held <= 0n || selling.has(s) || m.adds >= ADD_MAX) continue;
-      const slow = logReturn(m.closes, 60);
-      const last = m.closes[m.closes.length - 1]!;
-      const curVal = state.value(s, held);
-      // Never let one scale-in push the position past 49% of equity: the
-      // replay caps a position at 50% and would reject the fill.
-      const headroom = (state.equity * 49n) / 100n - curVal;
+      // Flat: look for a fresh step-catcher entry. "Fresh" means the
+      // 10-bar step crossed the threshold on THIS bar: the step a bar
+      // ago was still below it. Entering only at the crossing keeps us
+      // from buying late into a move that already ran several bars.
+      book.slices = 0;
+      if (paused) continue;
+      if (state.seq - book.lastExitSeq < COOLDOWN_BARS) continue;
+      if (state.seq - book.pendingBuySeq <= 1) continue;
+      const step = retBps(book.closes, STEP_BARS);
+      const stepPrev = retBps(book.closes.slice(0, -1), STEP_BARS);
+      const mom = retBps(book.closes, MOM_BARS);
       if (
-        slow !== null && slow * 10000 > ADD_TREND_BPS &&
-        last <= m.entry * (1 + ADD_ABOVE_BPS / 10000) &&
-        last >= m.entry * (1 - ADD_BELOW_BPS / 10000) &&
-        headroom >= ADD_NOTIONAL &&
-        state.cash - committedCash >= ADD_NOTIONAL
+        step !== null &&
+        step >= STEP_BPS &&
+        stepPrev !== null &&
+        stepPrev < STEP_BPS &&
+        mom !== null &&
+        mom > MOM_MIN_BPS
       ) {
-        orders.push({ side: 'buy', symbol: s, notional_quote_units: ADD_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        committedCash += ADD_NOTIONAL;
-        m.adds += 1;
-      }
-    }
-
-    // --- fresh entries: a real step, not yet extended ----------------------
-    const heldCount = SYMBOLS.filter((s) => (state.positions.get(s)?.qty ?? 0n) > 0n).length;
-    if (heldCount < MAX_HOLD) {
-      const cands: { s: string; fast: number }[] = [];
-      for (const s of SYMBOLS) {
-        const m = mem.get(s)!;
-        if ((state.positions.get(s)?.qty ?? 0n) > 0n) continue;
-        if (seq - m.exitedSeq < COOLDOWN_BARS) continue;
-        const fast = logReturn(m.closes, 10);
-        const mid = logReturn(m.closes, 30);
-        const long = logReturn(m.closes, 120);
-        if (fast === null || mid === null || long === null) continue;
-        const stepped = fast * 10000 > ENTER_FAST_BPS || mid * 10000 > ENTER_MID_BPS;
-        if (stepped && mid * 10000 > CONFIRM_MID_BPS && long * 10000 < EXTENDED_120_BPS) {
-          cands.push({ s, fast });
+        const slice = (state.equity * BigInt(SLICE_BPS)) / 10_000n;
+        const room = state.weightRoom(symbol);
+        const spend = slice < room ? slice : room;
+        const affordable = spend < cashLeft ? spend : cashLeft;
+        if (affordable >= 1_000_000n) {
+          orders.push({
+            side: "buy",
+            symbol,
+            notional_quote_units: affordable,
+            max_slippage_bps: SLIPPAGE_BPS,
+          });
+          cashLeft -= affordable;
+          book.entryRef = close;
+          book.peak = close;
+          book.slices = 1;
+          book.pendingBuySeq = state.seq;
         }
-      }
-      cands.sort((a, b) => b.fast - a.fast);
-      for (const { s } of cands.slice(0, MAX_HOLD - heldCount)) {
-        const total = (state.equity * BigInt(WEIGHT_BPS)) / 10000n;
-        const spendable = state.cash - committedCash;
-        const amount = total < spendable ? total : spendable;
-        if (amount < BigInt(SPLIT) * 1_000_000n) continue;
-        const per = amount / BigInt(SPLIT);
-        for (let k = 0; k < SPLIT; k++) {
-          orders.push({ side: 'buy', symbol: s, notional_quote_units: per, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        }
-        committedCash += per * BigInt(SPLIT);
-        const m = mem.get(s)!;
-        m.entry = m.closes[m.closes.length - 1]!;
-        m.peak = m.entry;
-        m.adds = 0;
       }
     }
 
     return orders;
   },
 });
-
-function enoughHistory(): boolean {
-  for (const s of SYMBOLS) {
-    if (mem.get(s)!.closes.length < MIN_HISTORY) return false;
-  }
-  return true;
-}
-
-function clearMemory(): void {
-  for (const s of SYMBOLS) {
-    const m = mem.get(s)!;
-    m.peak = 0;
-    m.entry = 0;
-    m.adds = 0;
-  }
-}
-
-function sellSplit(state: BarsState, orders: OrderInput[], s: string): void {
-  const qty = state.positions.get(s)?.qty ?? 0n;
-  if (qty <= 0n) return;
-  const per = qty / BigInt(SPLIT);
-  for (let k = 0; k < SPLIT; k++) {
-    const q = k < SPLIT - 1 ? per : qty - per * BigInt(SPLIT - 1);
-    if (q > 0n) {
-      orders.push({ side: 'sell', symbol: s, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    }
-  }
-}
